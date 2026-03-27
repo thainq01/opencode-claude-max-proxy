@@ -6,4 +6,9 @@ node_modules
 src/__tests__
 .dockerignore
 Dockerfile
-docker-compose.yml
+docker-compose*.yml
+DEPLOYMENT.md
+setup.sh
+scripts/
+auth/
+redis-data/

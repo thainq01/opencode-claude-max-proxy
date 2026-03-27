@@ -1,0 +1,232 @@
+version: '3.8'
+
+networks:
+  claude-proxy:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16
+
+services:
+  # Standalone Traefik Load Balancer
+  traefik:
+    image: traefik:v3.0
+    container_name: claude-proxy-lb
+    restart: unless-stopped
+    command:
+      - "--api.insecure=true"
+      - "--api.dashboard=true"
+      - "--ping=true"
+      - "--providers.docker=true"
+      - "--providers.docker.exposedbydefault=false"
+      - "--providers.docker.network=claude-proxy_claude-proxy"
+      - "--entrypoints.web.address=:8080"
+      - "--entrypoints.websecure.address=:4434"
+      - "--entrypoints.traefik.address=:8188"
+      - "--accesslog=true"
+      - "--log.level=INFO"
+      # Global retry on errors
+      - "--serversTransport.forwardingTimeouts.responseHeaderTimeout=300s"
+    ports:
+      - "800:8080"      # HTTP - mapped to host port 800
+      - "4430:4434"     # HTTPS - mapped to host port 4430
+      - "8188:8188"     # Dashboard
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./traefik/dynamic.yml:/traefik/dynamic.yml:ro
+    networks:
+      - claude-proxy
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.api.rule=Host(`localhost`) || Host(`traefik.local`)"
+      - "traefik.http.routers.api.entrypoints=traefik"
+      - "traefik.http.routers.api.service=api@internal"
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:8080/ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  # Redis with persistence (AOF) but 24h session TTL
+  redis:
+    image: redis:7-alpine
+    container_name: claude-proxy-redis
+    restart: unless-stopped
+    command: >
+      redis-server
+      --appendonly yes
+      --appendfsync everysec
+      --save 900 1
+      --save 300 10
+      --save 60 10000
+      --maxmemory 256mb
+      --maxmemory-policy allkeys-lru
+    volumes:
+      - redis-data:/data
+    networks:
+      - claude-proxy
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+  # Proxy Instance 1 - Account A
+  proxy-1:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: proxy-account-a
+    restart: unless-stopped
+    environment:
+      - CLAUDE_PROXY_PORT=3456
+      - CLAUDE_PROXY_HOST=0.0.0.0
+      - REDIS_URL=redis://redis:6379
+      - CLAUDE_PROXY_PASSTHROUGH=1
+      - CLAUDE_PROXY_ACCOUNT_ID=account-a
+      - CLAUDE_PROXY_MAX_CONCURRENT=10
+      - NODE_ENV=production
+    volumes:
+      - ./auth/account-a:/home/claude/.claude:ro
+    networks:
+      - claude-proxy
+    depends_on:
+      redis:
+        condition: service_healthy
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.proxy-1.rule=PathPrefix(`/`)"
+      - "traefik.http.routers.proxy-1.entrypoints=web"
+      - "traefik.http.services.proxy-1.loadbalancer.server.port=3456"
+      - "traefik.http.services.proxy-1.loadbalancer.healthcheck.path=/health"
+      - "traefik.http.services.proxy-1.loadbalancer.healthcheck.interval=10s"
+      - "traefik.http.services.proxy-1.loadbalancer.healthcheck.timeout=5s"
+    deploy:
+      resources:
+        limits:
+          cpus: '1'
+          memory: 512M
+        reservations:
+          cpus: '0.25'
+          memory: 128M
+
+  # Proxy Instance 2 - Account B
+  proxy-2:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: proxy-account-b
+    restart: unless-stopped
+    environment:
+      - CLAUDE_PROXY_PORT=3456
+      - CLAUDE_PROXY_HOST=0.0.0.0
+      - REDIS_URL=redis://redis:6379
+      - CLAUDE_PROXY_PASSTHROUGH=1
+      - CLAUDE_PROXY_ACCOUNT_ID=account-b
+      - CLAUDE_PROXY_MAX_CONCURRENT=10
+      - NODE_ENV=production
+    volumes:
+      - ./auth/account-b:/home/claude/.claude:ro
+    networks:
+      - claude-proxy
+    depends_on:
+      redis:
+        condition: service_healthy
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.proxy-2.rule=PathPrefix(`/`)"
+      - "traefik.http.routers.proxy-2.entrypoints=web"
+      - "traefik.http.services.proxy-2.loadbalancer.server.port=3456"
+      - "traefik.http.services.proxy-2.loadbalancer.healthcheck.path=/health"
+      - "traefik.http.services.proxy-2.loadbalancer.healthcheck.interval=10s"
+      - "traefik.http.services.proxy-2.loadbalancer.healthcheck.timeout=5s"
+    deploy:
+      resources:
+        limits:
+          cpus: '1'
+          memory: 512M
+        reservations:
+          cpus: '0.25'
+          memory: 128M
+
+  # Proxy Instance 3 - Account C
+  proxy-3:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: proxy-account-c
+    restart: unless-stopped
+    environment:
+      - CLAUDE_PROXY_PORT=3456
+      - CLAUDE_PROXY_HOST=0.0.0.0
+      - REDIS_URL=redis://redis:6379
+      - CLAUDE_PROXY_PASSTHROUGH=1
+      - CLAUDE_PROXY_ACCOUNT_ID=account-c
+      - CLAUDE_PROXY_MAX_CONCURRENT=10
+      - NODE_ENV=production
+    volumes:
+      - ./auth/account-c:/home/claude/.claude:ro
+    networks:
+      - claude-proxy
+    depends_on:
+      redis:
+        condition: service_healthy
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.proxy-3.rule=PathPrefix(`/`)"
+      - "traefik.http.routers.proxy-3.entrypoints=web"
+      - "traefik.http.services.proxy-3.loadbalancer.server.port=3456"
+      - "traefik.http.services.proxy-3.loadbalancer.healthcheck.path=/health"
+      - "traefik.http.services.proxy-3.loadbalancer.healthcheck.interval=10s"
+      - "traefik.http.services.proxy-3.loadbalancer.healthcheck.timeout=5s"
+    deploy:
+      resources:
+        limits:
+          cpus: '1'
+          memory: 512M
+        reservations:
+          cpus: '0.25'
+          memory: 128M
+
+  # Proxy Instance 4 - Account D
+  proxy-4:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: proxy-account-d
+    restart: unless-stopped
+    environment:
+      - CLAUDE_PROXY_PORT=3456
+      - CLAUDE_PROXY_HOST=0.0.0.0
+      - REDIS_URL=redis://redis:6379
+      - CLAUDE_PROXY_PASSTHROUGH=1
+      - CLAUDE_PROXY_ACCOUNT_ID=account-d
+      - CLAUDE_PROXY_MAX_CONCURRENT=10
+      - NODE_ENV=production
+    volumes:
+      - ./auth/account-d:/home/claude/.claude:ro
+    networks:
+      - claude-proxy
+    depends_on:
+      redis:
+        condition: service_healthy
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.proxy-4.rule=PathPrefix(`/`)"
+      - "traefik.http.routers.proxy-4.entrypoints=web"
+      - "traefik.http.services.proxy-4.loadbalancer.server.port=3456"
+      - "traefik.http.services.proxy-4.loadbalancer.healthcheck.path=/health"
+      - "traefik.http.services.proxy-4.loadbalancer.healthcheck.interval=10s"
+      - "traefik.http.services.proxy-4.loadbalancer.healthcheck.timeout=5s"
+    deploy:
+      resources:
+        limits:
+          cpus: '1'
+          memory: 512M
+        reservations:
+          cpus: '0.25'
+          memory: 128M
+
+volumes:
+  redis-data:
+    driver: local

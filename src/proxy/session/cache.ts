@@ -15,6 +15,11 @@ import {
   type SessionState,
   type LineageResult,
 } from "./lineage"
+import {
+  lookupSessionFromRedis,
+  storeSessionToRedis,
+  deleteSessionFromRedis,
+} from "./redisStore"
 
 // --- Cache setup ---
 
@@ -84,19 +89,20 @@ export function clearSessionCache() {
   try { clearSharedSessions() } catch {}
 }
 
-/** Evict a stale session from all caches and the shared store.
+/** Evict a stale session from all caches and stores.
  *  Used when a resume/undo fails because the upstream Claude session is gone. */
-export function evictSession(
+export async function evictSession(
   sessionId: string | undefined,
   workingDirectory?: string,
   messages?: Array<{ role: string; content: any }>
-): void {
+): Promise<void> {
   if (sessionId) {
     const cached = sessionCache.get(sessionId)
     if (cached) {
       removeFingerprintEntriesByClaudeSessionId(cached.claudeSessionId)
       sessionCache.delete(sessionId)
     }
+    await deleteSessionFromRedis(sessionId)
     try { evictSharedSession(sessionId) } catch {}
   }
   if (messages) {
@@ -107,6 +113,7 @@ export function evictSession(
         removeSessionEntriesByClaudeSessionId(cached.claudeSessionId)
         fingerprintCache.delete(fp)
       }
+      await deleteSessionFromRedis(fp)
       try { evictSharedSession(fp) } catch {}
     }
   }
@@ -121,71 +128,75 @@ function touchSession(state: SessionState): SessionState {
 }
 
 /** Look up a cached session by header or fingerprint.
+ *  Tries Redis first (for multi-instance), then local cache, then file store.
  *  Returns a LineageResult that classifies the mutation and includes the
  *  session state needed for the correct SDK action. */
-export function lookupSession(
+export async function lookupSession(
   sessionId: string | undefined,
   messages: Array<{ role: string; content: any }>,
   workingDirectory?: string
-): LineageResult {
-  if (sessionId) {
-    const cached = sessionCache.get(sessionId)
-    if (cached) {
-      const result = verifyLineage(cached, messages, sessionId, sessionCache)
-      if (result.type === "continuation" || result.type === "compaction") touchSession(result.session)
-      return result
-    }
-    const shared = lookupSharedSession(sessionId)
-    if (shared) {
-      const state: SessionState = {
-        claudeSessionId: shared.claudeSessionId,
-        lastAccess: Date.now(),
-        messageCount: shared.messageCount || 0,
-        lineageHash: shared.lineageHash || "",
-        messageHashes: shared.messageHashes,
-        sdkMessageUuids: shared.sdkMessageUuids,
-      }
-      const result = verifyLineage(state, messages, sessionId, sessionCache)
-      if (result.type === "continuation" || result.type === "compaction") {
-        sessionCache.set(sessionId, state)
-      }
-      return result
-    }
+): Promise<LineageResult> {
+  const key = sessionId || getConversationFingerprint(messages, workingDirectory)
+  
+  if (!key) {
     return { type: "diverged" }
   }
 
-  const fp = getConversationFingerprint(messages, workingDirectory)
-  if (fp) {
-    const cached = fingerprintCache.get(fp)
-    if (cached) {
-      const result = verifyLineage(cached, messages, fp, fingerprintCache)
-      if (result.type === "continuation" || result.type === "compaction") touchSession(result.session)
-      return result
+  // 1. Try local memory cache first (fastest)
+  const localCache = sessionId ? sessionCache : fingerprintCache
+  const cached = localCache.get(key)
+  if (cached) {
+    const result = verifyLineage(cached, messages, key, localCache)
+    if (result.type === "continuation" || result.type === "compaction") {
+      touchSession(result.session)
     }
-    const shared = lookupSharedSession(fp)
-    if (shared) {
-      const state: SessionState = {
-        claudeSessionId: shared.claudeSessionId,
-        lastAccess: Date.now(),
-        messageCount: shared.messageCount || 0,
-        lineageHash: shared.lineageHash || "",
-        messageHashes: shared.messageHashes,
-        sdkMessageUuids: shared.sdkMessageUuids,
-      }
-      const result = verifyLineage(state, messages, fp, fingerprintCache)
-      if (result.type === "continuation" || result.type === "compaction") {
-        fingerprintCache.set(fp, state)
-      }
-      return result
-    }
+    return result
   }
+
+  // 2. Try Redis (for cross-instance sharing)
+  const redisSession = await lookupSessionFromRedis(key)
+  if (redisSession) {
+    const state: SessionState = {
+      claudeSessionId: redisSession.claudeSessionId,
+      lastAccess: Date.now(),
+      messageCount: redisSession.messageCount || 0,
+      lineageHash: redisSession.lineageHash || "",
+      messageHashes: redisSession.messageHashes,
+      sdkMessageUuids: redisSession.sdkMessageUuids,
+    }
+    const result = verifyLineage(state, messages, key, localCache)
+    if (result.type === "continuation" || result.type === "compaction") {
+      localCache.set(key, state)
+    }
+    return result
+  }
+
+  // 3. Fall back to file store (legacy/compatibility)
+  const shared = lookupSharedSession(key)
+  if (shared) {
+    const state: SessionState = {
+      claudeSessionId: shared.claudeSessionId,
+      lastAccess: Date.now(),
+      messageCount: shared.messageCount || 0,
+      lineageHash: shared.lineageHash || "",
+      messageHashes: shared.messageHashes,
+      sdkMessageUuids: shared.sdkMessageUuids,
+    }
+    const result = verifyLineage(state, messages, key, localCache)
+    if (result.type === "continuation" || result.type === "compaction") {
+      localCache.set(key, state)
+    }
+    return result
+  }
+
   return { type: "diverged" }
 }
 
 /** Store a session mapping with lineage hash and SDK UUIDs for divergence detection.
+ *  Stores to: 1) Local cache, 2) Redis (if available), 3) File store (fallback)
  *  @param sdkMessageUuids — per-message SDK assistant UUIDs (null for user messages).
  *    If provided, merged with any previously stored UUIDs to build a complete map. */
-export function storeSession(
+export async function storeSession(
   sessionId: string | undefined,
   messages: Array<{ role: string; content: any }>,
   claudeSessionId: string,
@@ -203,11 +214,20 @@ export function storeSession(
     messageHashes,
     sdkMessageUuids,
   }
+  
   // In-memory cache
-  if (sessionId) sessionCache.set(sessionId, state)
   const fp = getConversationFingerprint(messages, workingDirectory)
+  if (sessionId) sessionCache.set(sessionId, state)
   if (fp) fingerprintCache.set(fp, state)
-  // Shared file store (cross-proxy resume)
+  
+  // Redis (primary for multi-instance)
   const key = sessionId || fp
-  if (key) storeSharedSession(key, claudeSessionId, state.messageCount, lineageHash, messageHashes, sdkMessageUuids)
+  if (key) {
+    await storeSessionToRedis(key, state)
+  }
+  
+  // Shared file store (legacy fallback)
+  if (key) {
+    storeSharedSession(key, claudeSessionId, state.messageCount, lineageHash, messageHashes, sdkMessageUuids)
+  }
 }

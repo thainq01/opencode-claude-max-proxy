@@ -1,0 +1,91 @@
+http:
+  # Middleware for rate limit retry
+  middlewares:
+    retry-middleware:
+      retry:
+        attempts: 3
+        initialInterval: 100ms
+    
+    # Circuit breaker - temporarily disable unhealthy instances
+    circuit-breaker:
+      circuitBreaker:
+        expression: "LatencyAtQuantileMS(50.0) > 3000"
+        checkPeriod: 10s
+        fallbackDuration: 30s
+        recoveryDuration: 30s
+
+  services:
+    # Weighted round-robin across all 4 instances
+    claude-proxy-cluster:
+      weighted:
+        services:
+          - name: proxy-1
+            weight: 1
+          - name: proxy-2
+            weight: 1
+          - name: proxy-3
+            weight: 1
+          - name: proxy-4
+            weight: 1
+        healthCheck:
+          path: /health
+          interval: 10s
+          timeout: 5s
+
+    # Individual service definitions with health checks
+    proxy-1:
+      loadBalancer:
+        servers:
+          - url: "http://proxy-1:3456"
+        healthCheck:
+          path: /health
+          interval: 10s
+          timeout: 5s
+          followRedirects: true
+
+    proxy-2:
+      loadBalancer:
+        servers:
+          - url: "http://proxy-2:3456"
+        healthCheck:
+          path: /health
+          interval: 10s
+          timeout: 5s
+          followRedirects: true
+
+    proxy-3:
+      loadBalancer:
+        servers:
+          - url: "http://proxy-3:3456"
+        healthCheck:
+          path: /health
+          interval: 10s
+          timeout: 5s
+          followRedirects: true
+
+    proxy-4:
+      loadBalancer:
+        servers:
+          - url: "http://proxy-4:3456"
+        healthCheck:
+          path: /health
+          interval: 10s
+          timeout: 5s
+          followRedirects: true
+
+  routers:
+    # Main router for API traffic
+    api-router:
+      rule: "PathPrefix(`/`)"
+      entryPoints:
+        - web
+      service: claude-proxy-cluster
+      middlewares:
+        - retry-middleware
+
+    # Health check aggregator endpoint
+    health-router:
+      rule: "Path(`/cluster-health`)"
+      entryPoints:
+        - web
+      service: claude-proxy-cluster
